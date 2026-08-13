@@ -109,7 +109,7 @@ namespace HelloDev.Loaders
             if (unloadAll)
                 await UnloadAllScenesAsync(showLoadingScreen, hideOnFinish: false, token: token);
 
-            if (showLoadingScreen)
+            if (showLoadingScreen && !unloadAll)
                 await ShowLoadingScreenAsync(token);
 
             float startTime = Time.time;
@@ -120,14 +120,14 @@ namespace HelloDev.Loaders
             SceneOperationWrapper wrapper = new SceneOperationWrapper(op, sceneReference.RuntimeKey.ToString(), true);
             AddHandle(wrapper);
 
-            op.Progress(p => wrapper.Progress = p).Forget();
+            op.Progress(p => wrapper.Progress = p);
             op.OnComplete(_ =>
             {
                 wrapper.IsDone = true;
                 OnSceneOperationComplete(wrapper);
-            }).Forget();
+            });
 
-            UpdateGlobalProgressAsync().Forget();
+            UpdateGlobalProgressAsync();
 
             // `op` is lazy — LoaderOperation only runs its factory when awaited or Forgotten.
             // ToUniTask() both starts the load and lets us wait for it, without disturbing the
@@ -188,12 +188,12 @@ namespace HelloDev.Loaders
                 var wrapper = new SceneOperationWrapper(op, sceneReference.RuntimeKey.ToString(), true);
                 AddHandle(wrapper);
 
-                op.Progress(p => wrapper.Progress = p).Forget();
+                op.Progress(p => wrapper.Progress = p);
                 op.OnComplete(_ =>
                 {
                     wrapper.IsDone = true;
                     OnSceneOperationComplete(wrapper);
-                }).Forget();
+                });
 
                 loadTasks.Add(op.ToUniTask(token));
             }
