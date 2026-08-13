@@ -107,10 +107,6 @@ namespace HelloDev.Loaders
             if (token.IsCancellationRequested) return;
 
             if (unloadAll)
-                // FIX (Scenario B): previously called with hideOnFinish defaulting to true, so the
-                // loading screen would hide here and then immediately show again a few lines down —
-                // a visible flicker plus a wasted release/reinstantiate of the loading-screen prefab.
-                // Keep it up continuously across the unload+load sequence instead.
                 await UnloadAllScenesAsync(showLoadingScreen, hideOnFinish: false, token: token);
 
             if (showLoadingScreen)
@@ -124,12 +120,12 @@ namespace HelloDev.Loaders
             SceneOperationWrapper wrapper = new SceneOperationWrapper(op, sceneReference.RuntimeKey.ToString(), true);
             AddHandle(wrapper);
 
-            op.Progress(p => wrapper.Progress = p);
+            op.Progress(p => wrapper.Progress = p).Forget();
             op.OnComplete(_ =>
             {
                 wrapper.IsDone = true;
                 OnSceneOperationComplete(wrapper);
-            });
+            }).Forget();
 
             UpdateGlobalProgressAsync().Forget();
 
@@ -192,12 +188,12 @@ namespace HelloDev.Loaders
                 var wrapper = new SceneOperationWrapper(op, sceneReference.RuntimeKey.ToString(), true);
                 AddHandle(wrapper);
 
-                op.Progress(p => wrapper.Progress = p);
+                op.Progress(p => wrapper.Progress = p).Forget();
                 op.OnComplete(_ =>
                 {
                     wrapper.IsDone = true;
                     OnSceneOperationComplete(wrapper);
-                });
+                }).Forget();
 
                 loadTasks.Add(op.ToUniTask(token));
             }
@@ -254,7 +250,7 @@ namespace HelloDev.Loaders
                 {
                     wrapper.IsDone = true;
                     OnSceneOperationComplete(wrapper);
-                });
+                }).Forget();
                 // ToUniTask() no longer re-registers its own OnComplete, so this callback is
                 // preserved — it actually starts and awaits the unload now.
                 await op.ToUniTask(token: token);
@@ -264,23 +260,16 @@ namespace HelloDev.Loaders
                 AsyncOperation unloadOp = SceneManager.UnloadSceneAsync(scene);
                 wrapper = new SceneOperationWrapper(unloadOp, scene.name, false);
                 AddHandle(wrapper);
-
-                // Wire the AsyncOperation's own completion into the wrapper — nothing else was
-                // ever setting wrapper.IsDone in this branch, so the WaitUntil below would
-                // otherwise wait on a flag that could never flip.
-                unloadOp.completed += _ =>
-                {
-                    wrapper.IsDone = true;
-                    OnSceneOperationComplete(wrapper);
-                };
-
+                if (unloadOp != null) unloadOp.completed += _ => { OnUnloadCompleted(); };
+                else OnUnloadCompleted();
                 await UniTask.WaitUntil(() => wrapper.IsDone, cancellationToken: token);
             }
 
-            // FIX (Scenario D): removed the redundant explicit hide-check that used to sit here.
-            // OnSceneOperationComplete (triggered above, for both branches) already hides the
-            // loading screen once no handles remain — and it does so correctly regardless of this
-            // call's own showLoadingScreen flag, which the old check here incorrectly gated on.
+            void OnUnloadCompleted()
+            {
+                wrapper.IsDone = true;
+                OnSceneOperationComplete(wrapper);
+            }
         }
 
         public async UniTask UnloadAllScenesAsync(bool showLoadingScreen, bool hideOnFinish = true,
@@ -342,8 +331,6 @@ namespace HelloDev.Loaders
             {
                 wrapper.IsDone = true;
                 OnSceneOperationComplete(wrapper);
-                // FIX (Scenario F): dispose the CTS once the load completes — it was previously
-                // created and never disposed, leaking one per client connection/scene load.
                 cts.Dispose();
             };
             UpdateGlobalProgressAsync().Forget();
