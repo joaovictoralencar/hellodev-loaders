@@ -20,9 +20,8 @@ namespace HelloDev.Loader
             bool useMinLoadingTime = false,
             CancellationToken token = default);
 
-        UniTask LoadSceneAsync(
+        UniTask LoadScenesAsync(
             AssetReference[] sceneReferences,
-            LoadSceneMode loadMode,
             bool showLoadingScreen = true,
             bool unloadAll = false,
             bool useMinLoadingTime = false,
