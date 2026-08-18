@@ -84,20 +84,6 @@ namespace HelloDev.Loader
         public static UniTask<T> LoadAssetAsync<T>(string address, CancellationToken token) where T : Object
             => LoadAssetInternalAsync<T>(address, null, token);
 
-// In the #region Instantiate block
-
-        /// <summary>
-        /// Instantiates a prefab. Cancellation via token aborts the await.
-        /// </summary>
-        public static UniTask<GameObject> InstantiateAsync(
-            AssetReferenceGameObject prefabReference,
-            CancellationToken token,
-            Transform parent = null,
-            Vector3 position = default,
-            Quaternion rotation = default,
-            bool releaseOnDestroy = true)
-            => InstantiateInternalAsync(prefabReference, parent, position, rotation, releaseOnDestroy, null, token);
-
         /// <summary>
         /// Loads and caches an asset. Concurrent calls on the same reference share one operation.
         /// </summary>
@@ -190,7 +176,6 @@ namespace HelloDev.Loader
             bool releaseOnDestroy = true)
             => new((progress, token) => InstantiateInternalAsync(prefabReference, parent, position, rotation, releaseOnDestroy, progress, token));
 
-
         /// <summary>
         /// Instantiates multiple prefabs in parallel. Partial failures are collected in an AggregateException.
         /// Progress reports completed instances out of total (0–1).
@@ -251,11 +236,7 @@ namespace HelloDev.Loader
             AssetReference sceneReference,
             LoadSceneMode loadMode = LoadSceneMode.Additive,
             bool activateOnLoad = true)
-            // FIX (Scenario A): the token was previously dropped here — the factory ignored its
-            // `token` parameter and called LoadSceneInternalAsync without one at all, so a cancelled
-            // caller had zero effect on the in-flight Addressables operation.
             => new((progress, token) => LoadSceneInternalAsync(sceneReference, loadMode, activateOnLoad, progress, token));
-
 
         /// <summary>
         /// Unloads a scene loaded with LoadScene/LoadSceneAsync. Fire-and-forget overload.
@@ -403,6 +384,42 @@ namespace HelloDev.Loader
         public static bool IsSceneTracked(string sceneName)
         {
             return _sceneNameToKey.ContainsKey(sceneName);
+        }
+
+        #endregion
+
+        #region Public — Scene Handle Pruning
+
+        /// <summary>
+        /// Removes any tracked scene handles whose underlying Unity scene is no longer loaded.
+        /// Call this after a LoadSceneMode.Single load or any operation that implicitly unloads scenes.
+        /// </summary>
+        public static void PruneStaleSceneHandles()
+        {
+            var staleKeys = new List<string>();
+
+            foreach (var kvp in _sceneHandles)
+            {
+                bool isValid;
+                try
+                {
+                    isValid = kvp.Value.IsValid() && kvp.Value.IsDone && kvp.Value.Result.Scene.isLoaded;
+                }
+                catch
+                {
+                    isValid = false;
+                }
+
+                if (!isValid)
+                    staleKeys.Add(kvp.Key);
+            }
+
+            foreach (var key in staleKeys)
+            {
+                _sceneHandles.Remove(key);
+                RemoveStaleSceneName(key);
+                LogVerbose($"Pruned stale scene handle for key: {key}");
+            }
         }
 
         #endregion
@@ -558,6 +575,8 @@ namespace HelloDev.Loader
 
                 LogWarning($"Stale or invalid handle detected, removing: {key}");
                 _sceneHandles.Remove(key);
+                // Also remove any name mapping that may be stale.
+                RemoveStaleSceneName(key);
             }
             else
             {
@@ -574,10 +593,6 @@ namespace HelloDev.Loader
             }
             catch (OperationCanceledException)
             {
-                // FIX (Scenario A): Addressables gives us no way to actually abort an in-flight
-                // operation. Rather than let it finish silently and untracked (an orphaned scene
-                // nobody knows about), keep the handle tracked and auto-unload it the moment it
-                // does finish.
                 LogWarning($"LoadSceneAsync cancelled: {key}. Will auto-unload once the in-flight load completes.");
                 AutoUnloadOnCancelledLoadAsync(key, handle).Forget();
                 throw;
@@ -600,10 +615,6 @@ namespace HelloDev.Loader
             return handle.Result;
         }
 
-        // FIX (Scenario A): completes the auto-unload of a scene whose load was cancelled by the
-        // caller after the Addressables operation had already started. Only touches tracking state
-        // if nothing newer has since replaced the handle for this key, so it can never clobber a
-        // legitimate subsequent load of the same scene.
         private static async UniTask AutoUnloadOnCancelledLoadAsync(string key, AsyncOperationHandle<SceneInstance> handle)
         {
             if (!handle.IsDone)
@@ -630,8 +641,6 @@ namespace HelloDev.Loader
             RemoveStaleSceneName(key);
         }
 
-        // FIX (Scenario E): shared helper — scrubs the reverse name→key mapping for a key that no
-        // longer has a handle, regardless of which unload path removed it.
         private static void RemoveStaleSceneName(string key)
         {
             string staleName = null;
@@ -659,9 +668,6 @@ namespace HelloDev.Loader
             string key = sceneReference.RuntimeKey.ToString();
             bool unloaded = await UnloadSceneByKeyInternalAsync(key);
 
-            // FIX (Scenario E): this path (unload by AssetReference) previously never touched
-            // _sceneNameToKey at all, leaving a stale name→key entry behind after a successful
-            // unload if the caller didn't go through UnloadSceneByNameAsync.
             if (unloaded)
                 RemoveStaleSceneName(key);
         }
@@ -676,16 +682,10 @@ namespace HelloDev.Loader
 
             bool unloaded = await UnloadSceneByKeyInternalAsync(key);
 
-            // FIX (Scenario E): previously this mapping was removed *before* the unload was
-            // awaited. If the unload then failed, IsSceneTracked(sceneName) would start lying —
-            // returning false for a scene Addressables still considered loaded — which could send
-            // a later SceneLoader.UnloadSceneAsync call down the wrong (raw SceneManager) path.
             if (unloaded)
                 _sceneNameToKey.Remove(sceneName);
         }
 
-        // Shared unload path used by UnloadSceneInternalAsync and UnloadSceneByNameInternalAsync.
-        // Returns true only if the handle was actually unloaded and removed from tracking.
         private static async UniTask<bool> UnloadSceneByKeyInternalAsync(string key)
         {
             if (!_sceneHandles.TryGetValue(key, out var handle))
@@ -699,9 +699,6 @@ namespace HelloDev.Loader
 
             if (unloadHandle.Status != AsyncOperationStatus.Succeeded)
             {
-                // FIX (Scenario E): keep the handle tracked on failure instead of removing it
-                // pre-emptively — the scene may still be loaded, and a caller should be able to
-                // see that (via IsSceneTracked) and retry the unload.
                 LogError($"Scene unload failed, keeping handle tracked for retry: {key}");
                 return false;
             }
@@ -719,9 +716,6 @@ namespace HelloDev.Loader
             foreach (var key in keys)
                 tasks.Add(UnloadSceneByKeyInternalAsync(key));
 
-            // FIX (Scenario E): previously every handle and the entire _sceneNameToKey map were
-            // cleared *before* the unloads were awaited, and success/failure was never checked.
-            // A failed unload would silently lose all tracking for a scene that was still loaded.
             var results = await UniTask.WhenAll(tasks);
 
             for (int i = 0; i < keys.Count; i++)

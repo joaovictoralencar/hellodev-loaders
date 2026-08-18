@@ -38,6 +38,8 @@ namespace HelloDev.Loaders
         private float _lastGlobalProgress;
         private Tween _progressTween;
 
+        private CancellationTokenSource _progressCts;
+
         #endregion
 
         #region Properties
@@ -135,41 +137,59 @@ namespace HelloDev.Loaders
             if (token.IsCancellationRequested) return;
 
             float timeStart = Time.time;
-            if (useMinLoadingTime) _waitingForMinLoadingTime = true;
 
-            if (showLoadingScreen)
-                await ShowLoadingScreenAsync(token);
-
-            List<UniTask> loadTasks = new List<UniTask>();
-            bool firstValidUsed = false;
-
-            foreach (var sceneReference in sceneReferences)
-            {
-                if (sceneReference == null || string.IsNullOrEmpty(sceneReference.RuntimeKey.ToString()))
-                    continue;
-
-                LoadSceneMode mode = unloadAll ? (firstValidUsed ? LoadSceneMode.Additive : LoadSceneMode.Single) : uniformLoadMode;
-                firstValidUsed = true;
-
-                var op = Loader.Loader.LoadSceneAsync(sceneReference, mode, activateOnLoad: true);
-                TrackLoadOperation(op, sceneReference.RuntimeKey.ToString());
-                loadTasks.Add(op.ToUniTask(token));
-            }
-
-            UpdateGlobalProgressAsync().Forget();
-
+            // FIX: Ensure the flag is always cleared even if an exception or cancellation occurs.
             if (useMinLoadingTime)
+                _waitingForMinLoadingTime = true;
+
+            try
             {
-                float remaining = Mathf.Max(0, _minLoadingTime - (Time.time - timeStart));
-                loadTasks.Add(LoadingWaitingTimeAsync(remaining, token));
+                if (showLoadingScreen)
+                    await ShowLoadingScreenAsync(token);
+
+                List<UniTask> loadTasks = new List<UniTask>();
+                bool firstValidUsed = false;
+
+                foreach (var sceneReference in sceneReferences)
+                {
+                    if (sceneReference == null || string.IsNullOrEmpty(sceneReference.RuntimeKey.ToString()))
+                        continue;
+
+                    LoadSceneMode mode = unloadAll ? (firstValidUsed ? LoadSceneMode.Additive : LoadSceneMode.Single) : uniformLoadMode;
+                    firstValidUsed = true;
+
+                    var op = Loader.Loader.LoadSceneAsync(sceneReference, mode, activateOnLoad: true);
+                    TrackLoadOperation(op, sceneReference.RuntimeKey.ToString());
+                    loadTasks.Add(op.ToUniTask(token));
+                }
+
+                // Cancel any previous progress update loop to avoid multiple concurrent loops.
+                _progressCts?.Cancel();
+                _progressCts = new CancellationTokenSource();
+                UpdateGlobalProgressAsync(_progressCts.Token).Forget();
+
+                if (useMinLoadingTime)
+                {
+                    float remaining = Mathf.Max(0, _minLoadingTime - (Time.time - timeStart));
+                    loadTasks.Add(LoadingWaitingTimeAsync(remaining, token));
+                }
+
+                await UniTask.WhenAll(loadTasks);
+
+                // A Single-mode load unloads other scenes implicitly (outside our tracked Loader flow),
+                // so any handle left pointing at a now-unloaded scene needs to be pruned by hand.
+                if (unloadAll || uniformLoadMode == LoadSceneMode.Single)
+                {
+                    PruneStaleHandles();
+                    // Also prune Loader's internal tracking so a later load of the same scene works correctly.
+                    Loader.Loader.PruneStaleSceneHandles();
+                }
             }
-
-            await UniTask.WhenAll(loadTasks);
-
-            // A Single-mode load unloads other scenes implicitly (outside our tracked Loader flow),
-            // so any handle left pointing at a now-unloaded scene needs to be pruned by hand.
-            if (unloadAll || uniformLoadMode == LoadSceneMode.Single)
-                PruneStaleHandles();
+            finally
+            {
+                // Ensure min loading time flag is always cleared.
+                _waitingForMinLoadingTime = false;
+            }
         }
 
         #endregion
@@ -278,7 +298,7 @@ namespace HelloDev.Loaders
                 wrapper.IsDone = true;
                 OnSceneOperationComplete(wrapper);
             };
-            UpdateGlobalProgressAsync().Forget();
+            UpdateGlobalProgressAsync(CancellationToken.None).Forget();
             // TODO: Hide loading screen when all clients have loaded
         }
 
@@ -321,6 +341,13 @@ namespace HelloDev.Loaders
             try
             {
                 if (_loadingScreenVisible) return;
+
+                // Validate reference before instantiate
+                if (_loadingScreenReference == null || !_loadingScreenReference.RuntimeKeyIsValid())
+                {
+                    LogError("Loading screen reference is null or invalid.");
+                    return;
+                }
 
                 if (_loadingScreenObject != null)
                 {
@@ -422,8 +449,6 @@ namespace HelloDev.Loaders
             var wrapper = new SceneOperationWrapper(op, sceneName, false);
             AddHandle(wrapper);
 
-            // Not Forgotten here — the caller awaits this same op via ToUniTask() right after,
-            // and starting it twice (once via Forget, once via await) would run the factory twice.
             op.OnComplete(() =>
             {
                 wrapper.IsDone = true;
@@ -466,11 +491,11 @@ namespace HelloDev.Loaders
             }
         }
 
-        private async UniTask UpdateGlobalProgressAsync()
+        private async UniTask UpdateGlobalProgressAsync(CancellationToken token)
         {
-            while (true)
+            while (!token.IsCancellationRequested)
             {
-                await UniTask.Yield();
+                await UniTask.Yield(cancellationToken: token);
 
                 List<SceneOperationWrapper> handles;
                 lock (_handleLock)
