@@ -101,8 +101,6 @@ namespace HelloDev.Loaders
 
         public UniTask LoadScenesAsync(AssetReference[] sceneReferences, bool showLoadingScreen = true, bool unloadAll = false, bool useMinLoadingTime = false, CancellationToken token = default)
         {
-            // No explicit loadMode from the caller here: when unloadAll is true the first valid
-            // scene loads Single and the rest Additive; when false, everything loads Additive.
             return LoadScenesInternalAsync(sceneReferences, LoadSceneMode.Additive, showLoadingScreen, unloadAll, useMinLoadingTime, token);
         }
 
@@ -117,12 +115,6 @@ namespace HelloDev.Loaders
             LoadScenesInternalAsync(sceneReferences, loadMode, showLoadingScreen, unloadAll, useMinLoadingTime, CancellationToken.None).Forget();
         }
 
-        /// <summary>
-        /// Single worker behind every load path. When <paramref name="unloadAll"/> is true, the
-        /// first valid scene in the array loads Single (implicitly unloading everything else) and
-        /// the rest load Additive; <paramref name="uniformLoadMode"/> is ignored in that case.
-        /// When false, every scene loads with <paramref name="uniformLoadMode"/> as given by the caller.
-        /// </summary>
         private async UniTask LoadScenesInternalAsync(AssetReference[] sceneReferences, LoadSceneMode uniformLoadMode, bool showLoadingScreen, bool unloadAll, bool useMinLoadingTime, CancellationToken token)
         {
             if (sceneReferences == null || sceneReferences.Length == 0)
@@ -136,9 +128,10 @@ namespace HelloDev.Loaders
 
             if (token.IsCancellationRequested) return;
 
+            Loader.Loader.PruneStaleSceneHandles();
+
             float timeStart = Time.time;
 
-            // FIX: Ensure the flag is always cleared even if an exception or cancellation occurs.
             if (useMinLoadingTime)
                 _waitingForMinLoadingTime = true;
 
@@ -163,7 +156,6 @@ namespace HelloDev.Loaders
                     loadTasks.Add(op.ToUniTask(token));
                 }
 
-                // Cancel any previous progress update loop to avoid multiple concurrent loops.
                 _progressCts?.Cancel();
                 _progressCts = new CancellationTokenSource();
                 UpdateGlobalProgressAsync(_progressCts.Token).Forget();
@@ -176,18 +168,24 @@ namespace HelloDev.Loaders
 
                 await UniTask.WhenAll(loadTasks);
 
-                // A Single-mode load unloads other scenes implicitly (outside our tracked Loader flow),
-                // so any handle left pointing at a now-unloaded scene needs to be pruned by hand.
                 if (unloadAll || uniformLoadMode == LoadSceneMode.Single)
                 {
                     PruneStaleHandles();
-                    // Also prune Loader's internal tracking so a later load of the same scene works correctly.
                     Loader.Loader.PruneStaleSceneHandles();
                 }
             }
+            catch (OperationCanceledException)
+            {
+                LogWarning("Scene loading cancelled.");
+                throw;
+            }
+            catch (Exception e)
+            {
+                LogError($"Scene loading failed: {e}");
+                throw;
+            }
             finally
             {
-                // Ensure min loading time flag is always cleared.
                 _waitingForMinLoadingTime = false;
             }
         }
@@ -216,7 +214,6 @@ namespace HelloDev.Loaders
 
             SceneOperationWrapper wrapper;
 
-            // Use Loader if this scene is tracked, else fallback to Unity SceneManager
             if (Loader.Loader.IsSceneTracked(scene.name))
             {
                 var op = Loader.Loader.UnloadSceneByNameAsync(scene.name);
@@ -331,18 +328,19 @@ namespace HelloDev.Loaders
 
         #region Private — Loading Screen (prefab via Loader)
 
-        // Show/Hide are serialized by _loadingScreenGate: concurrent callers simply queue instead
-        // of busy-polling a state enum. Each call is a no-op if the screen is already in the
-        // requested state once it acquires the gate.
-
         private async UniTask ShowLoadingScreenAsync(CancellationToken token)
         {
+            // If already visible, no need to acquire the gate.
+            if (_loadingScreenVisible)
+                return;
+
             await _loadingScreenGate.WaitAsync(token);
             try
             {
-                if (_loadingScreenVisible) return;
+                // Re-check after acquiring the gate in case another Show already made it visible.
+                if (_loadingScreenVisible)
+                    return;
 
-                // Validate reference before instantiate
                 if (_loadingScreenReference == null || !_loadingScreenReference.RuntimeKeyIsValid())
                 {
                     LogError("Loading screen reference is null or invalid.");
@@ -384,12 +382,18 @@ namespace HelloDev.Loaders
 
         private async UniTask HideLoadingScreenAsync(CancellationToken token)
         {
+            // Wait for min loading time before acquiring the gate.
+            await UniTask.WaitUntil(() => !_waitingForMinLoadingTime, cancellationToken: token);
+
             await _loadingScreenGate.WaitAsync(token);
             try
             {
-                if (!_loadingScreenVisible) return;
+                // If a new load has started, skip hiding.
+                if (_waitingForMinLoadingTime)
+                    return;
 
-                await UniTask.WaitUntil(() => !_waitingForMinLoadingTime, cancellationToken: token);
+                if (!_loadingScreenVisible)
+                    return;
 
                 if (_progressTween.isAlive) _progressTween.Stop();
                 await Tween.Custom(this, _globalProgress, 1f, 0.5f,
@@ -467,24 +471,16 @@ namespace HelloDev.Loaders
                 HideLoadingScreenAsync(CancellationToken.None).Forget();
         }
 
-        /// <summary>
-        /// Removes handles for scenes that were unloaded implicitly by a Single-mode load
-        /// (i.e. outside the normal OnComplete → RemoveHandle flow).
-        /// </summary>
         private void PruneStaleHandles()
         {
             lock (_handleLock)
             {
                 _activeHandles.RemoveAll(wrapper =>
                 {
-                    if (wrapper.IsDone) return false; // already headed for normal removal, leave it
+                    if (wrapper.IsDone) return false;
 
                     Scene scene = SceneManager.GetSceneByName(wrapper.SceneName);
                     bool stillLoaded = scene.IsValid() && scene.isLoaded;
-
-                    if (!stillLoaded)
-                        LogVerbose($"Pruning stale handle for '{wrapper.SceneName}' — " +
-                                   "unloaded implicitly by a Single-mode scene load.");
 
                     return !stillLoaded;
                 });
@@ -534,7 +530,6 @@ namespace HelloDev.Loaders
         #endregion
     }
 
-    // Bridge extensions: convert LoaderOperations into awaitable UniTasks
     public static class LoaderOperationExtensions
     {
         public static async UniTask<T> ToUniTask<T>(this LoaderOperation<T> operation, CancellationToken token = default)
@@ -550,12 +545,11 @@ namespace HelloDev.Loaders
         }
     }
 
-    // Unified scene operation wrapper (handles Loader operations and Unity fallback)
     public class SceneOperationWrapper : IEquatable<SceneOperationWrapper>
     {
-        public AsyncOperation AsyncOperation { get; } // Unity fallback
-        public LoaderOperation LoaderOperation { get; } // Non‑generic (e.g., unload)
-        public LoaderOperation<SceneInstance> LoaderSceneOperation { get; } // Scene load
+        public AsyncOperation AsyncOperation { get; }
+        public LoaderOperation LoaderOperation { get; }
+        public LoaderOperation<SceneInstance> LoaderSceneOperation { get; }
 
         public string SceneName { get; }
         public bool IsLoading { get; }
@@ -563,7 +557,6 @@ namespace HelloDev.Loaders
         public float Progress { get; set; }
         public bool IsDone { get; set; }
 
-        // Unity AsyncOperation constructor
         public SceneOperationWrapper(AsyncOperation asyncOperation, string sceneName, bool isLoading)
         {
             AsyncOperation = asyncOperation;
@@ -571,7 +564,6 @@ namespace HelloDev.Loaders
             IsLoading = isLoading;
         }
 
-        // LoaderOperation (non‑generic) constructor
         public SceneOperationWrapper(LoaderOperation loaderOperation, string sceneName, bool isLoading)
         {
             LoaderOperation = loaderOperation;
@@ -579,7 +571,6 @@ namespace HelloDev.Loaders
             IsLoading = isLoading;
         }
 
-        // LoaderOperation<SceneInstance> constructor
         public SceneOperationWrapper(LoaderOperation<SceneInstance> loaderSceneOperation, string sceneName, bool isLoading)
         {
             LoaderSceneOperation = loaderSceneOperation;

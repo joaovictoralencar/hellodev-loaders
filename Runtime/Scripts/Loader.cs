@@ -13,28 +13,13 @@ using Object = UnityEngine.Object;
 
 namespace HelloDev.Loader
 {
-    /// <summary>
-    /// Static Addressables facade
-    /// All async methods return a LoaderOperation that supports fluent chaining:
-    ///   await Loader.LoadAssetAsync&lt;T&gt;(ref)
-    ///       .Progress(p => slider.value = p)
-    ///       .OnComplete(asset => Use(asset));
-    /// </summary>
     public static class Loader
     {
         #region Fields
 
-        // Non-instantiated assets, keyed by AssetReference.RuntimeKey
         private static readonly Dictionary<string, AsyncOperationHandle> _loadedHandles = new();
-
-        // Label-loaded assets, keyed by label string. Each entry holds all handles for that label.
         private static readonly Dictionary<string, List<AsyncOperationHandle>> _labelHandles = new();
-
-        // Scene handles, keyed by AssetReference.RuntimeKey
         private static readonly Dictionary<string, AsyncOperationHandle<SceneInstance>> _sceneHandles = new();
-
-        // Maps Unity scene name → AssetReference.RuntimeKey, populated after each successful scene load.
-        // Allows callers to unload a scene by its Unity name without holding an AssetReference themselves.
         private static readonly Dictionary<string, string> _sceneNameToKey = new();
 
         #endregion
@@ -50,11 +35,6 @@ namespace HelloDev.Loader
 
         #region Initialize
 
-        /// <summary>
-        /// Explicitly initializes the Addressables system. Safe to call multiple times.
-        /// Call on startup (e.g. splash screen) to avoid a hitch on the first asset load.
-        /// Fire-and-forget overload — use when you don't need to await completion.
-        /// </summary>
         public static void Initialize(Action onComplete = null)
         {
             var op = InitializeAsync();
@@ -62,51 +42,27 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Explicitly initializes the Addressables system. Safe to call multiple times.
-        /// Call on startup (e.g. splash screen) to avoid a hitch on the first asset load.
-        /// </summary>
         public static LoaderOperation InitializeAsync() => new((_, _) => InitializeInternalAsync());
 
         #endregion
 
         #region Load
 
-        /// <summary>
-        /// Loads and caches an asset. Cancellation via token aborts the await and throws OperationCanceledException.
-        /// </summary>
         public static UniTask<T> LoadAssetAsync<T>(AssetReference assetReference, CancellationToken token) where T : Object
             => LoadAssetInternalAsync<T>(assetReference, null, token);
 
-        /// <summary>
-        /// Loads and caches an asset by address. Cancellation via token aborts the await.
-        /// </summary>
         public static UniTask<T> LoadAssetAsync<T>(string address, CancellationToken token) where T : Object
             => LoadAssetInternalAsync<T>(address, null, token);
 
-        /// <summary>
-        /// Loads and caches an asset. Concurrent calls on the same reference share one operation.
-        /// </summary>
         public static LoaderOperation<T> LoadAssetAsync<T>(AssetReference assetReference) where T : Object
             => new((progress, token) => LoadAssetInternalAsync<T>(assetReference, progress, token));
 
-        /// <summary>
-        /// Loads and caches an asset by its Addressable address string.
-        /// Concurrent calls on the same address share one operation.
-        /// </summary>
         public static LoaderOperation<T> LoadAssetAsync<T>(string address) where T : Object
             => new((progress, token) => LoadAssetInternalAsync<T>(address, progress, token));
 
-        /// <summary>
-        /// Loads all assets with the given label. Returns a dictionary keyed by each asset's address (PrimaryKey).
-        /// Stores handles internally — release with ReleaseLabel(label) when done.
-        /// </summary>
         public static LoaderOperation<Dictionary<string, T>> LoadByLabelAsync<T>(string label) where T : Object
             => new((progress, token) => LoadByLabelInternalAsync<T>(label, progress));
 
-        /// <summary>
-        /// Preloads a list of assets into the cache in parallel. Fire-and-forget overload.
-        /// </summary>
         public static void Preload(IEnumerable<AssetReference> references, Action<float> onProgress = null, Action onComplete = null)
         {
             var op = PreloadAsync(references);
@@ -115,15 +71,9 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Preloads a list of assets into the cache in parallel. Use before entering a scene or battle.
-        /// </summary>
         public static LoaderOperation PreloadAsync(IEnumerable<AssetReference> references)
             => new((progress, token) => PreloadInternalAsync(references, progress));
 
-        /// <summary>
-        /// Returns true if the asset is already fully loaded in the cache. Does not trigger a load.
-        /// </summary>
         public static bool IsLoaded(AssetReference assetReference)
         {
             if (assetReference == null || !assetReference.RuntimeKeyIsValid()) return false;
@@ -133,9 +83,6 @@ namespace HelloDev.Loader
                    && handle.Status == AsyncOperationStatus.Succeeded;
         }
 
-        /// <summary>
-        /// Returns a cached asset without triggering a load. Returns null if not yet loaded.
-        /// </summary>
         public static T TryGetCached<T>(AssetReference assetReference) where T : Object
         {
             if (!IsLoaded(assetReference)) return null;
@@ -146,11 +93,6 @@ namespace HelloDev.Loader
 
         #region Instantiate
 
-        /// <summary>
-        /// Instantiates a prefab. Each call creates one independently tracked instance.
-        /// If releaseOnDestroy is true (default), the instance self-releases when destroyed.
-        /// Fire-and-forget overload — use from void callers. Optional onComplete callback receives the spawned GameObject.
-        /// </summary>
         public static void Instantiate(
             AssetReferenceGameObject prefabReference,
             Transform parent = null,
@@ -164,10 +106,6 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Instantiates a prefab. Each call creates one independently tracked instance.
-        /// If releaseOnDestroy is true (default), the instance self-releases when destroyed.
-        /// </summary>
         public static LoaderOperation<GameObject> InstantiateAsync(
             AssetReferenceGameObject prefabReference,
             Transform parent = null,
@@ -176,10 +114,6 @@ namespace HelloDev.Loader
             bool releaseOnDestroy = true)
             => new((progress, token) => InstantiateInternalAsync(prefabReference, parent, position, rotation, releaseOnDestroy, progress, token));
 
-        /// <summary>
-        /// Instantiates multiple prefabs in parallel. Partial failures are collected in an AggregateException.
-        /// Progress reports completed instances out of total (0–1).
-        /// </summary>
         public static LoaderOperation<List<GameObject>> InstantiateAllAsync(
             IEnumerable<AssetReferenceGameObject> prefabReferences,
             Transform parent = null,
@@ -190,9 +124,6 @@ namespace HelloDev.Loader
 
         #region Scene
 
-        /// <summary>
-        /// Loads an Addressable scene. Fire-and-forget overload — use from void callers (e.g. UI buttons).
-        /// </summary>
         public static void LoadScene(
             AssetReference sceneReference,
             LoadSceneMode loadMode = LoadSceneMode.Additive,
@@ -208,9 +139,6 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Loads an Addressable scene. Fire-and-forget overload — use from void callers (e.g. UI buttons).
-        /// </summary>
         public static void LoadScene(
             SceneReference sceneReference,
             LoadSceneMode loadMode = LoadSceneMode.Additive,
@@ -224,23 +152,12 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Loads an Addressable scene and caches its handle for unloading.
-        /// Use LoadSceneMode.Additive to layer scenes. LoadSceneMode.Single triggers UnloadUnusedAssets automatically.
-        /// WARNING: activateOnLoad = false blocks the entire Addressables queue until ActivateAsync() is called.
-        /// Cancelling the operation's token cannot abort the underlying Addressables operation once started
-        /// (Addressables offers no hard-cancel API) — instead, the scene is auto-unloaded once it finishes
-        /// loading, so a cancelled request never leaves an orphaned, untracked scene behind.
-        /// </summary>
         public static LoaderOperation<SceneInstance> LoadSceneAsync(
             AssetReference sceneReference,
             LoadSceneMode loadMode = LoadSceneMode.Additive,
             bool activateOnLoad = true)
             => new((progress, token) => LoadSceneInternalAsync(sceneReference, loadMode, activateOnLoad, progress, token));
 
-        /// <summary>
-        /// Unloads a scene loaded with LoadScene/LoadSceneAsync. Fire-and-forget overload.
-        /// </summary>
         public static void UnloadScene(AssetReference sceneReference, Action onComplete = null)
         {
             var op = UnloadSceneAsync(sceneReference);
@@ -248,17 +165,9 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Unloads a scene loaded with LoadSceneAsync and releases its handle.
-        /// Scene unload is always asynchronous — WaitForCompletion has no effect on it.
-        /// </summary>
         public static LoaderOperation UnloadSceneAsync(AssetReference sceneReference)
             => new((_, _) => UnloadSceneInternalAsync(sceneReference));
 
-        /// <summary>
-        /// Unloads an addressable scene by its Unity scene name. Safe to call on non-addressable
-        /// scenes — silently skips if the name isn't tracked. Fire-and-forget overload.
-        /// </summary>
         public static void UnloadSceneByName(string sceneName, Action onComplete = null)
         {
             var op = UnloadSceneByNameAsync(sceneName);
@@ -266,16 +175,9 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Unloads an addressable scene by its Unity scene name and releases its handle.
-        /// Safe to call on non-addressable scenes — silently skips if the name isn't tracked.
-        /// </summary>
         public static LoaderOperation UnloadSceneByNameAsync(string sceneName)
             => new((_, _) => UnloadSceneByNameInternalAsync(sceneName));
 
-        /// <summary>
-        /// Unloads all loaded scenes. Fire-and-forget overload.
-        /// </summary>
         public static void UnloadAllScenes(Action onComplete = null)
         {
             var op = UnloadAllScenesAsync();
@@ -283,9 +185,6 @@ namespace HelloDev.Loader
             op.Forget();
         }
 
-        /// <summary>
-        /// Unloads all loaded scenes. Does not affect loaded assets or instances.
-        /// </summary>
         public static LoaderOperation UnloadAllScenesAsync()
             => new((_, _) => UnloadAllScenesInternalAsync());
 
@@ -293,16 +192,10 @@ namespace HelloDev.Loader
 
         #region Release
 
-        /// <summary>
-        /// Releases a cached loaded asset. Call once when the asset is no longer needed, not per-instance.
-        /// </summary>
         public static void Release(AssetReference assetReference)
         {
             if (assetReference == null || !assetReference.IsValid() || !assetReference.RuntimeKeyIsValid())
-            {
-                //LogVerbose("Release skipped: null or invalid reference.");
                 return;
-            }
 
             string key = assetReference.RuntimeKey.ToString();
 
@@ -317,9 +210,6 @@ namespace HelloDev.Loader
             LogVerbose($"Released: {key}");
         }
 
-        /// <summary>
-        /// Releases all assets loaded with LoadByLabelAsync for the given label.
-        /// </summary>
         public static void ReleaseLabel(string label)
         {
             if (!_labelHandles.TryGetValue(label, out var handles))
@@ -335,9 +225,6 @@ namespace HelloDev.Loader
             LogVerbose($"Label released: '{label}'.");
         }
 
-        /// <summary>
-        /// Destroys an instance created with InstantiateAsync and releases its handle.
-        /// </summary>
         public static void ReleaseInstance(GameObject instance)
         {
             if (instance == null)
@@ -349,9 +236,6 @@ namespace HelloDev.Loader
             Addressables.ReleaseInstance(instance);
         }
 
-        /// <summary>
-        /// Releases a list of instances. Null entries are safely skipped.
-        /// </summary>
         public static void ReleaseInstances(IEnumerable<GameObject> instances)
         {
             foreach (var instance in instances)
@@ -359,10 +243,6 @@ namespace HelloDev.Loader
             Resources.UnloadUnusedAssets();
         }
 
-        /// <summary>
-        /// Releases all cached loaded assets and all label groups.
-        /// Does not affect instances or scenes — release those with ReleaseInstance and UnloadSceneAsync.
-        /// </summary>
         public static void ReleaseAll()
         {
             foreach (var pair in _loadedHandles)
@@ -378,9 +258,6 @@ namespace HelloDev.Loader
             LogVerbose("All cached assets released.");
         }
 
-        /// <summary>
-        /// Returns true if a scene with the given Unity scene name was loaded via Loader and is still tracked.
-        /// </summary>
         public static bool IsSceneTracked(string sceneName)
         {
             return _sceneNameToKey.ContainsKey(sceneName);
@@ -390,10 +267,6 @@ namespace HelloDev.Loader
 
         #region Public — Scene Handle Pruning
 
-        /// <summary>
-        /// Removes any tracked scene handles whose underlying Unity scene is no longer loaded.
-        /// Call this after a LoadSceneMode.Single load or any operation that implicitly unloads scenes.
-        /// </summary>
         public static void PruneStaleSceneHandles()
         {
             var staleKeys = new List<string>();
@@ -418,8 +291,12 @@ namespace HelloDev.Loader
             {
                 _sceneHandles.Remove(key);
                 RemoveStaleSceneName(key);
-                LogVerbose($"Pruned stale scene handle for key: {key}");
             }
+        }
+
+        public static int GetSceneHandleCount()
+        {
+            return _sceneHandles.Count;
         }
 
         #endregion
@@ -575,15 +452,9 @@ namespace HelloDev.Loader
 
                 LogWarning($"Stale or invalid handle detected, removing: {key}");
                 _sceneHandles.Remove(key);
-                // Also remove any name mapping that may be stale.
                 RemoveStaleSceneName(key);
             }
-            else
-            {
-                LogVerbose($"No existing handle for key: {key}");
-            }
 
-            LogVerbose($"Starting LoadSceneAsync: {key}");
             AsyncOperationHandle<SceneInstance> handle = Addressables.LoadSceneAsync(sceneReference, loadMode, activateOnLoad);
             _sceneHandles[key] = handle;
 
@@ -607,8 +478,6 @@ namespace HelloDev.Loader
                 throw new Exception($"[Loader] Scene load failed. Key: {key}");
             }
 
-            // Map the Unity scene name → RuntimeKey so callers can unload by name
-            // without needing to hold on to the original AssetReference.
             _sceneNameToKey[handle.Result.Scene.name] = key;
 
             Log($"Scene loaded: {handle.Result.Scene.name}");
@@ -933,10 +802,6 @@ namespace HelloDev.Loader
         #endregion
     }
 
-    /// <summary>
-    /// Automatically releases an Addressables instance handle on destroy.
-    /// Guards against double-release if ReleaseInstance is also called manually.
-    /// </summary>
     internal class AddressableAutoRelease : MonoBehaviour
     {
         private bool _released;
