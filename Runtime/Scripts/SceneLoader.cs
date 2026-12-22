@@ -364,7 +364,7 @@ namespace HelloDev.Loaders
                     _loadingScreenLoadOp = null;
                 }
 
-                _loadingScreenLoadOp = Loader.Loader.InstantiateAsync(_loadingScreenReference);
+                _loadingScreenLoadOp = Loader.Loader.InstantiateAsync(_loadingScreenReference, parent: transform);
                 if (_loadingScreenLoadOp == null)
                 {
                     LogError("Failed to instantiate loading screen via Loader");
