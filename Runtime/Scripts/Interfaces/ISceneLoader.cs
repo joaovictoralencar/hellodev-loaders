@@ -12,7 +12,7 @@ namespace HelloDev.Loader
         bool IsUnloading { get; }
         bool IsLoadingScreenActive { get; }
 
-        UniTask LoadSceneAsync(
+        UniTask<Scene> LoadSceneAsync(
             AssetReference sceneReference,
             LoadSceneMode loadMode,
             bool showLoadingScreen = true,
@@ -20,7 +20,7 @@ namespace HelloDev.Loader
             bool useMinLoadingTime = false,
             CancellationToken token = default);
 
-        UniTask LoadScenesAsync(
+        UniTask<Scene[]> LoadScenesAsync(
             AssetReference[] sceneReferences,
             bool showLoadingScreen = true,
             bool unloadAll = false,
@@ -65,9 +65,9 @@ namespace HelloDev.Loader
             bool useMinLoadingTime = false);
 
 #if UNITY_NETCODE_GAMEOBJECTS
-void LoadNetworkSceneForget(
-    string sceneName,
-    LoadSceneMode loadMode);
+        void LoadNetworkSceneForget(
+            string sceneName,
+            LoadSceneMode loadMode);
 #endif
     }
 }

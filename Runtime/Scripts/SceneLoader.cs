@@ -88,18 +88,19 @@ namespace HelloDev.Loaders
 
         #region Public — Load (Async)
 
-        public async UniTask LoadSceneAsync(AssetReference sceneReference, LoadSceneMode loadMode, bool showLoadingScreen = true, bool unloadAll = false, bool useMinLoadingTime = false, CancellationToken token = default)
+        public async UniTask<Scene> LoadSceneAsync(AssetReference sceneReference, LoadSceneMode loadMode, bool showLoadingScreen = true, bool unloadAll = false, bool useMinLoadingTime = false, CancellationToken token = default)
         {
             if (sceneReference == null)
             {
                 LogError("Scene reference is not assigned.");
-                return;
+                return default;
             }
 
-            await LoadScenesInternalAsync(new[] { sceneReference }, loadMode, showLoadingScreen, unloadAll, useMinLoadingTime, token);
+            Scene[] loaded = await LoadScenesInternalAsync(new[] { sceneReference }, loadMode, showLoadingScreen, unloadAll, useMinLoadingTime, token);
+            return loaded.Length > 0 ? loaded[0] : default;
         }
 
-        public UniTask LoadScenesAsync(AssetReference[] sceneReferences, bool showLoadingScreen = true, bool unloadAll = false, bool useMinLoadingTime = false, CancellationToken token = default)
+        public UniTask<Scene[]> LoadScenesAsync(AssetReference[] sceneReferences, bool showLoadingScreen = true, bool unloadAll = false, bool useMinLoadingTime = false, CancellationToken token = default)
         {
             return LoadScenesInternalAsync(sceneReferences, LoadSceneMode.Additive, showLoadingScreen, unloadAll, useMinLoadingTime, token);
         }
@@ -115,18 +116,18 @@ namespace HelloDev.Loaders
             LoadScenesInternalAsync(sceneReferences, loadMode, showLoadingScreen, unloadAll, useMinLoadingTime, CancellationToken.None).Forget();
         }
 
-        private async UniTask LoadScenesInternalAsync(AssetReference[] sceneReferences, LoadSceneMode uniformLoadMode, bool showLoadingScreen, bool unloadAll, bool useMinLoadingTime, CancellationToken token)
+        private async UniTask<Scene[]> LoadScenesInternalAsync(AssetReference[] sceneReferences, LoadSceneMode uniformLoadMode, bool showLoadingScreen, bool unloadAll, bool useMinLoadingTime, CancellationToken token)
         {
             if (sceneReferences == null || sceneReferences.Length == 0)
             {
                 LogError("Scene reference array is null or empty.");
-                return;
+                return Array.Empty<Scene>();
             }
 
             foreach (var reference in sceneReferences)
                 if (reference == null || string.IsNullOrEmpty(reference.RuntimeKey.ToString())) LogWarning("Scene reference is not assigned.");
 
-            if (token.IsCancellationRequested) return;
+            if (token.IsCancellationRequested) return Array.Empty<Scene>();
 
             Loader.Loader.PruneStaleSceneHandles();
 
@@ -140,7 +141,7 @@ namespace HelloDev.Loaders
                 if (showLoadingScreen)
                     await ShowLoadingScreenAsync(token);
 
-                List<UniTask> loadTasks = new List<UniTask>();
+                var sceneTasks = new List<UniTask<SceneInstance>>();
                 bool firstValidUsed = false;
 
                 foreach (var sceneReference in sceneReferences)
@@ -153,26 +154,35 @@ namespace HelloDev.Loaders
 
                     var op = Loader.Loader.LoadSceneAsync(sceneReference, mode, activateOnLoad: true);
                     TrackLoadOperation(op, sceneReference.RuntimeKey.ToString());
-                    loadTasks.Add(op.ToUniTask(token));
+                    sceneTasks.Add(op.ToUniTask(token));
                 }
 
                 _progressCts?.Cancel();
                 _progressCts = new CancellationTokenSource();
                 UpdateGlobalProgressAsync(_progressCts.Token).Forget();
 
+                UniTask minTimeTask = UniTask.CompletedTask;
                 if (useMinLoadingTime)
                 {
                     float remaining = Mathf.Max(0, _minLoadingTime - (Time.time - timeStart));
-                    loadTasks.Add(LoadingWaitingTimeAsync(remaining, token));
+                    minTimeTask = LoadingWaitingTimeAsync(remaining, token);
                 }
 
-                await UniTask.WhenAll(loadTasks);
+                SceneInstance[] instances = await UniTask.WhenAll(sceneTasks);
+                if (useMinLoadingTime)
+                    await minTimeTask;
 
                 if (unloadAll || uniformLoadMode == LoadSceneMode.Single)
                 {
                     PruneStaleHandles();
                     Loader.Loader.PruneStaleSceneHandles();
                 }
+
+                var scenes = new Scene[instances.Length];
+                for (int i = 0; i < instances.Length; i++)
+                    scenes[i] = instances[i].Scene;
+
+                return scenes;
             }
             catch (OperationCanceledException)
             {
